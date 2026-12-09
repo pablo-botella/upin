@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mkskill>
+  <version-spec params="major:byte,minor:[0-99],build:word">
+    <version major="0" minor="0" build="1" lock="major">
+      <ts></ts>
+    </version>
+    <label key="title" volatile="true" default-to-ts="true"></label>
+    <create file="__publish.bat" git-ignore="true" eol="crlf">
+@echo off
+set TAG={$$$ version $$$}
+git rev-parse -q --verify refs/tags/%TAG% &gt;NUL 2&gt;&amp;1 &amp;&amp; goto :exists
+git ls-remote --exit-code --tags origin %TAG% &gt;NUL 2&gt;&amp;1 &amp;&amp; goto :exists
+git tag %TAG%
+git push origin main --tags
+exit /b 0
+:exists
+echo ERROR: tag %TAG% already exists - run -vinc first
+exit /b 1
+</create>
+  </version-spec>
+  <project id="main" name="certkit" project-type="Go-Module">
+    <meta>
+      <module>github.com/pablo-botella/certkit</module>
+      <license>MIT</license>
+      <description>Certificate chores of a self-hosted HTTPS server in Go — mint a private CA and the server certificate it signs, reuse both across runs, inspect a certificate in place, load PKCS#12 files, manage the CA in the operating system trust store and pick or export certificates from the Windows certificate store; also a certkit command line tool. Use when working with github.com/pablo-botella/certkit or when a Go program has to issue and install its own TLS certificates.</description>
+    </meta>
+  </project>
+  <version-history max="10"></version-history>
+</mkskill>
