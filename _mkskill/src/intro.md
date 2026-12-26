@@ -4,24 +4,31 @@ mkskill:
   in: readme
 ---
 
-# certkit
+# upin
 
-The certificate chores of a self-hosted HTTPS server, for Go: mint a
-private CA and the server certificate it signs, keep both stable across
-runs, check a certificate already in place, and get the CA trusted by
-the operating system. A `certkit` command does the same from a console.
+**U**tilities for **P**rivate **I**nfrastructure and **N**ames: a private
+PKI toolkit.
+
+The certificate chores of a self-hosted HTTPS server, for Go: create a
+private CA, issue the server certificate it signs and keep it stable
+across runs, create and sign certificate requests, list and check certificates
+from files, running servers or the Windows store, get the CA trusted by
+the operating system, and name the server in the hosts file.
 
 ```go
-paths, err := certkit.GenerateCerts(certkit.CertGenOptions{
+ca, err := upin.CreateCA(upin.CAOptions{Dir: "certs", CommonName: "Example CA"})
+// certs/ca.crt, certs/ca.key
+
+paths, err := upin.GenerateCerts(upin.CertGenOptions{
     CertsDir:     "certs",
     Organization: "Example",
-    CAName:       "Example CA",
-    Hostname:     "box.example.com",
+    Hostnames:    []string{"box.example.com", "192.168.1.20"},
+    CACertPath:   ca.Cert,
+    CAKeyPath:    ca.Key,
 })
-// certs/ca.crt, certs/ca.key, certs/server.crt, certs/server.key
+// certs/server.crt, certs/server.key
 
-err = certkit.InstallCATrustStore(paths.CACert)   // needs elevation
+err = upin.InstallCATrustStore(ca.Cert)   // needs elevation
 ```
 
-One dependency, `software.sslmate.com/src/go-pkcs12`, for PKCS#12
-files. Everything else is the standard library.
+No dependencies: the standard library only.

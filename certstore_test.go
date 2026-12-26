@@ -1,4 +1,4 @@
-package certkit
+package upin
 
 import (
 	"crypto/rand"
@@ -89,7 +89,7 @@ func TestExportCertFromStoreBadThumbprint(t *testing.T) {
 		t.Skip("needs the Windows certificate store")
 	}
 	for _, in := range []string{"", "abc", "'; exit 0; '"} {
-		res, err := ExportCertFromStore(in, "certkit-test")
+		res, err := ExportCertFromStore(in, "upin-test")
 		if !errors.Is(err, ErrInvalidThumbprint) {
 			res.Cleanup()
 			t.Errorf("ExportCertFromStore(%q): error %v, want ErrInvalidThumbprint", in, err)
@@ -108,7 +108,7 @@ func TestExportCertFromStoreUnknown(t *testing.T) {
 		t.Fatal(err)
 	}
 	thumb := hex.EncodeToString(raw)
-	prefix := "certkit-test-" + thumb[:12]
+	prefix := "upin-test-" + thumb[:12]
 
 	res, err := ExportCertFromStore(thumb, prefix)
 	if err == nil {

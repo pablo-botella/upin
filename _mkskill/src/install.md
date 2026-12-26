@@ -7,5 +7,5 @@ mkskill:
 ## Install
 
 ```
-go get github.com/pablo-botella/certkit
+go get github.com/pablo-botella/upin
 ```

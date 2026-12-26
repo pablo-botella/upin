@@ -1,4 +1,4 @@
-package certkit
+package upin
 
 import (
 	"crypto/sha1"
@@ -14,22 +14,28 @@ import (
 
 // InstallCATrustStore installs a CA certificate into the operating system's
 // trust store. This operation requires elevated privileges (administrator on
-// Windows, root/sudo on macOS and Linux).
+// Windows, root/sudo on macOS and Linux); without them it changes nothing
+// and returns ErrNotElevated.
 func InstallCATrustStore(caCertPath string) error {
 	if _, err := os.Stat(caCertPath); err != nil {
 		return fmt.Errorf("CA certificate not found: %s", caCertPath)
 	}
 
+	var install func(string) error
 	switch runtime.GOOS {
 	case "windows":
-		return installCATrustStoreWindows(caCertPath)
+		install = installCATrustStoreWindows
 	case "darwin":
-		return installCATrustStoreDarwin(caCertPath)
+		install = installCATrustStoreDarwin
 	case "linux":
-		return installCATrustStoreLinux(caCertPath)
+		install = installCATrustStoreLinux
 	default:
 		return fmt.Errorf("unsupported operating system: %s", runtime.GOOS)
 	}
+	if !IsElevated() {
+		return ErrNotElevated
+	}
+	return install(caCertPath)
 }
 
 func installCATrustStoreWindows(caCertPath string) error {
@@ -62,7 +68,7 @@ func linuxTrustPath(caCertPath string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return "/usr/local/share/ca-certificates/certkit-" + strings.ToLower(thumb[:16]) + ".crt", nil
+	return "/usr/local/share/ca-certificates/upin-" + strings.ToLower(thumb[:16]) + ".crt", nil
 }
 
 // caThumbprint returns the SHA-1 thumbprint of the first certificate in a
@@ -108,23 +114,29 @@ func installCATrustStoreLinux(caCertPath string) error {
 }
 
 // RemoveCATrustStore removes a CA certificate from the operating system's
-// trust store. This is a best-effort operation; errors are returned but
-// callers may choose to ignore them.
+// trust store. It needs the same privileges as InstallCATrustStore and
+// returns ErrNotElevated without them. This is a best-effort operation;
+// errors are returned but callers may choose to ignore them.
 func RemoveCATrustStore(caCertPath string) error {
 	if _, err := os.Stat(caCertPath); err != nil {
 		return fmt.Errorf("CA certificate not found: %s", caCertPath)
 	}
 
+	var remove func(string) error
 	switch runtime.GOOS {
 	case "windows":
-		return removeCATrustStoreWindows(caCertPath)
+		remove = removeCATrustStoreWindows
 	case "darwin":
-		return removeCATrustStoreDarwin(caCertPath)
+		remove = removeCATrustStoreDarwin
 	case "linux":
-		return removeCATrustStoreLinux(caCertPath)
+		remove = removeCATrustStoreLinux
 	default:
 		return fmt.Errorf("unsupported operating system: %s", runtime.GOOS)
 	}
+	if !IsElevated() {
+		return ErrNotElevated
+	}
+	return remove(caCertPath)
 }
 
 func removeCATrustStoreWindows(caCertPath string) error {

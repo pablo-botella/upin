@@ -1,4 +1,4 @@
-package certkit
+package upin
 
 import (
 	"crypto"
@@ -18,24 +18,35 @@ import (
 	"time"
 )
 
-// ErrCertExists is returned by GenerateCerts when ForceServer is set, the
-// target server certificate or key file already exists and Overwrite is not.
+// ErrCertExists is returned when a file that would have to be replaced is
+// already there: a CA file, which is never replaced, or a server certificate
+// or key file when GenerateCerts has ForceServer and not Overwrite. Test it
+// with errors.Is.
 var ErrCertExists = errors.New("certificate file already exists")
 
-// CertGenOptions configures CA + server certificate generation.
+// ErrNoCA is returned by GenerateCerts when the caller names no CA to sign
+// with: neither CACertPath with CAKeyPath nor CACert with CAKey. Test it with
+// errors.Is.
+var ErrNoCA = errors.New("no CA to sign with: give its certificate and its key")
+
+// errNoHostname is returned when a server certificate has to be issued and
+// Hostnames is empty: the certificate would name nothing.
+var errNoHostname = errors.New("Hostnames needs at least one name to issue a server certificate")
+
+// CertGenOptions configures GenerateCerts.
 type CertGenOptions struct {
 	CertsDir     string // output directory for cert files
 	Organization string // X.509 Organization field
-	CAName       string // CA CommonName
-	Hostname     string // server CommonName + SAN
-	CAYears      int    // CA validity in years (default 10)
 	ServerYears  int    // server cert validity in years (default 2)
 
-	// CACertPath / CAKeyPath: when both are set, the server cert is signed with
-	// this existing CA (any filename) instead of creating or reusing one in
-	// CertsDir. The CA files are NOT written into CertsDir — they stay wherever the
-	// operator keeps them. This is how a single shared CA is reused across installs
-	// and portable packages.
+	// Hostnames are the DNS names and IP addresses the server certificate is
+	// issued for, and no other is added. The first one is also its CommonName.
+	Hostnames []string
+
+	// CACertPath / CAKeyPath: PEM files of the CA that signs (any filename).
+	// They are NOT written into CertsDir: they stay wherever the operator
+	// keeps them. This is how a single shared CA is used across installs and
+	// portable packages.
 	CACertPath string
 	CAKeyPath  string
 
@@ -51,11 +62,16 @@ type CertGenOptions struct {
 	ServerCertName string
 
 	// ForceServer always issues a new server certificate, even when the one
-	// in place is still valid for the CA and hostname. The CA is never
+	// in place is still valid for the CA and hostnames. The CA is never
 	// affected. Unless Overwrite is also set, existing target files make the
 	// call fail with ErrCertExists instead of being replaced.
 	ForceServer bool
 	Overwrite   bool
+
+	// KeyEncipherment also gives the server certificate that key usage,
+	// which some servers with an RSA key need for old clients. A certificate
+	// in place without it is then not reused.
+	KeyEncipherment bool
 }
 
 // CertPaths holds the paths to generated certificate files and says which
@@ -66,24 +82,25 @@ type CertPaths struct {
 	ServerCert string
 	ServerKey  string
 
-	CACreated     bool // a new CA was minted in CertsDir
 	ServerCreated bool // a new server certificate was issued (else reused)
 }
 
-// GenerateCerts creates a self-signed CA and a server certificate signed by it.
-// The hostname is added as a SAN (Subject Alternative Name).
+// GenerateCerts issues a server certificate signed by the CA it is given:
+// CACertPath with CAKeyPath, or CACert with CAKey. It never creates a CA and
+// never picks one up from CertsDir: without a CA it fails with ErrNoCA, and
+// CreateCA is the one that creates. The hostnames become the SANs (Subject
+// Alternative Names) of the certificate. A server certificate in place that
+// is still good for that CA and those hostnames is kept.
 func GenerateCerts(opts CertGenOptions) (*CertPaths, error) {
+	if (opts.CACert == nil || opts.CAKey == nil) && (opts.CACertPath == "" || opts.CAKeyPath == "") {
+		return nil, ErrNoCA
+	}
+	dnsNames, ipAddresses, err := splitHostnames(opts.Hostnames)
+	if err != nil {
+		return nil, err
+	}
 	if err := os.MkdirAll(opts.CertsDir, 0700); err != nil {
 		return nil, fmt.Errorf("creating certs dir: %w", err)
-	}
-
-	caYears := opts.CAYears
-	if caYears <= 0 {
-		caYears = 10
-	}
-	serverYears := opts.ServerYears
-	if serverYears <= 0 {
-		serverYears = 2
 	}
 
 	name := opts.ServerCertName
@@ -112,15 +129,15 @@ func GenerateCerts(opts CertGenOptions) (*CertPaths, error) {
 	keepServer := func(caCert *x509.Certificate) bool {
 		return !opts.ForceServer &&
 			fileExists(paths.ServerCert) && fileExists(paths.ServerKey) &&
-			serverCertUpToDate(paths.ServerCert, caCert, opts.Hostname)
+			serverCertUpToDate(paths.ServerCert, caCert, opts.Hostnames, opts.KeyEncipherment)
 	}
 
 	var caCert *x509.Certificate
 	var caKey crypto.Signer
 
-	// Resolve the CA (never regenerated once it exists — a CA already trusted
-	// by clients must stay stable; only the server leaf is refreshed, and only
-	// when it no longer matches: different CA, different hostname, or expiring).
+	// The CA is the one the caller names, and no other. Only the server leaf
+	// is refreshed, and only when it no longer matches: different CA, a
+	// hostname not covered, or expiring.
 	switch {
 	case opts.CACert != nil && opts.CAKey != nil:
 		// In-memory CA (e.g. exported from the Windows certificate store). Only
@@ -128,6 +145,13 @@ func GenerateCerts(opts CertGenOptions) (*CertPaths, error) {
 		// distribution; the private key never touches the disk here.
 		caCert = opts.CACert
 		caKey = opts.CAKey
+		// A ca.crt with its ca.key is another CA that lives here, and a CA
+		// is never replaced.
+		if fileExists(paths.CACert) && fileExists(paths.CAKey) {
+			if old, err := readCertPEM(paths.CACert); err != nil || !old.Equal(caCert) {
+				return nil, fmt.Errorf("%w: another CA lives in %s", ErrCertExists, opts.CertsDir)
+			}
+		}
 		if err := writePEM(paths.CACert, "CERTIFICATE", caCert.Raw); err != nil {
 			return nil, err
 		}
@@ -136,7 +160,7 @@ func GenerateCerts(opts CertGenOptions) (*CertPaths, error) {
 			return paths, nil
 		}
 
-	case opts.CACertPath != "" && opts.CAKeyPath != "":
+	default:
 		// Operator-provided CA files (any filename). They stay where they are —
 		// never copied into CertsDir; only the server cert lands here.
 		paths.CACert = opts.CACertPath
@@ -150,87 +174,26 @@ func GenerateCerts(opts CertGenOptions) (*CertPaths, error) {
 			return paths, nil
 		}
 
-	case fileExists(paths.CACert) && fileExists(paths.CAKey):
-		// Reuse the CA already living in CertsDir.
-		var err error
-		caCert, caKey, err = loadCA(paths.CACert, paths.CAKey)
-		if err != nil {
-			return nil, fmt.Errorf("loading existing CA: %w", err)
-		}
-		if keepServer(caCert) {
-			return paths, nil
-		}
-
-	default:
-		// No CA anywhere: create one.
-		newKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-		if err != nil {
-			return nil, fmt.Errorf("generating CA key: %w", err)
-		}
-
-		caTemplate := &x509.Certificate{
-			SerialNumber: newCertSerial(),
-			Subject: pkix.Name{
-				Organization: []string{opts.Organization},
-				CommonName:   opts.CAName,
-			},
-			NotBefore:             time.Now(),
-			NotAfter:              time.Now().Add(time.Duration(caYears) * 365 * 24 * time.Hour),
-			IsCA:                  true,
-			KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
-			BasicConstraintsValid: true,
-		}
-
-		caCertDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, &newKey.PublicKey, newKey)
-		if err != nil {
-			return nil, fmt.Errorf("creating CA cert: %w", err)
-		}
-
-		caCert, err = x509.ParseCertificate(caCertDER)
-		if err != nil {
-			return nil, fmt.Errorf("parsing CA cert: %w", err)
-		}
-		caKey = newKey
-
-		if err := writePEM(paths.CACert, "CERTIFICATE", caCertDER); err != nil {
-			return nil, err
-		}
-		if err := writeKeyPEM(paths.CAKey, newKey); err != nil {
-			return nil, err
-		}
-		paths.CACreated = true
 	}
 
-	// (Re)generate the server cert, signed by the reused or newly created CA.
+	// (Re)generate the server cert, signed by that CA.
+	if len(opts.Hostnames) == 0 {
+		return nil, errNoHostname
+	}
 	serverKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generating server key: %w", err)
 	}
 
-	serverTemplate := &x509.Certificate{
-		SerialNumber: newCertSerial(),
-		Subject: pkix.Name{
-			Organization: []string{opts.Organization},
-			CommonName:   opts.Hostname,
-		},
-		NotBefore: time.Now(),
-		NotAfter:  time.Now().Add(time.Duration(serverYears) * 365 * 24 * time.Hour),
-		KeyUsage:  x509.KeyUsageDigitalSignature,
-		ExtKeyUsage: []x509.ExtKeyUsage{
-			x509.ExtKeyUsageServerAuth,
-		},
-	}
-
-	if ip := net.ParseIP(opts.Hostname); ip != nil {
-		serverTemplate.IPAddresses = []net.IP{ip}
-	} else {
-		serverTemplate.DNSNames = []string{opts.Hostname}
-	}
-	serverTemplate.IPAddresses = append(serverTemplate.IPAddresses, net.ParseIP("127.0.0.1"))
-
-	serverCertDER, err := x509.CreateCertificate(rand.Reader, serverTemplate, caCert, &serverKey.PublicKey, caKey)
+	serverCertDER, err := issueServerCert(serverLeaf{
+		subject:         certSubject(opts.Organization, opts.Hostnames[0]),
+		dnsNames:        dnsNames,
+		ips:             ipAddresses,
+		years:           opts.ServerYears,
+		keyEncipherment: opts.KeyEncipherment,
+	}, &serverKey.PublicKey, caCert, caKey)
 	if err != nil {
-		return nil, fmt.Errorf("creating server cert: %w", err)
+		return nil, err
 	}
 
 	if err := writePEM(paths.ServerCert, "CERTIFICATE", serverCertDER); err != nil {
@@ -244,11 +207,58 @@ func GenerateCerts(opts CertGenOptions) (*CertPaths, error) {
 	return paths, nil
 }
 
+// serverLeaf is what varies from one server certificate to another.
+type serverLeaf struct {
+	subject         pkix.Name
+	dnsNames        []string
+	ips             []net.IP
+	years           int // default 2
+	keyEncipherment bool
+}
+
+// issueServerCert creates a server certificate and returns its DER. It is
+// the only place that says what such a certificate is like.
+func issueServerCert(leaf serverLeaf, publicKey crypto.PublicKey, caCert *x509.Certificate, caKey crypto.Signer) ([]byte, error) {
+	if caCert.BasicConstraintsValid && !caCert.IsCA {
+		return nil, fmt.Errorf("the certificate of %s is not a CA, so it cannot sign others", caCert.Subject)
+	}
+	years := leaf.years
+	if years <= 0 {
+		years = 2
+	}
+	now := time.Now().UTC()
+	if now.After(caCert.NotAfter) {
+		return nil, fmt.Errorf("the CA expired on %s", caCert.NotAfter.Format("2006-01-02"))
+	}
+	template := &x509.Certificate{
+		SerialNumber: newCertSerial(),
+		Subject:      leaf.subject,
+		DNSNames:     leaf.dnsNames,
+		IPAddresses:  leaf.ips,
+		NotBefore:    now,
+		NotAfter:     now.AddDate(0, 0, 365*years),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	if template.NotAfter.After(caCert.NotAfter) {
+		template.NotAfter = caCert.NotAfter // nobody accepts it any longer than that
+	}
+	if leaf.keyEncipherment {
+		template.KeyUsage |= x509.KeyUsageKeyEncipherment
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, caCert, publicKey, caKey)
+	if err != nil {
+		return nil, fmt.Errorf("creating server cert: %w", err)
+	}
+	return der, nil
+}
+
 // serverCertUpToDate reports whether the server certificate at certPath can
 // keep serving: signed by the given CA, not close to expiry (30-day margin),
-// and covering the requested hostname/IP. When it cannot, the caller
+// with the key encipherment usage when that is asked for, and covering every
+// requested hostname and IP. When it cannot, the caller
 // regenerates the leaf — the CA itself always stays untouched.
-func serverCertUpToDate(certPath string, caCert *x509.Certificate, hostname string) bool {
+func serverCertUpToDate(certPath string, caCert *x509.Certificate, hostnames []string, keyEncipherment bool) bool {
 	cert, err := readCertPEM(certPath)
 	if err != nil {
 		return false
@@ -259,7 +269,34 @@ func serverCertUpToDate(certPath string, caCert *x509.Certificate, hostname stri
 	if time.Now().Add(30 * 24 * time.Hour).After(cert.NotAfter) {
 		return false
 	}
-	return hostname == "" || certCoversHost(cert, hostname)
+	if keyEncipherment && cert.KeyUsage&x509.KeyUsageKeyEncipherment == 0 {
+		return false
+	}
+	for _, h := range hostnames {
+		if !certCoversHost(cert, h) {
+			return false
+		}
+	}
+	return true
+}
+
+// splitHostnames tells the IP addresses from the DNS names, and refuses what
+// cannot go into a certificate.
+func splitHostnames(hostnames []string) (dnsNames []string, ips []net.IP, err error) {
+	for _, h := range hostnames {
+		if h == "" {
+			return nil, nil, errors.New("empty hostname")
+		}
+		if ip := net.ParseIP(h); ip != nil {
+			ips = append(ips, ip)
+			continue
+		}
+		if strings.ContainsFunc(h, func(r rune) bool { return r > 127 }) {
+			return nil, nil, fmt.Errorf("hostname %q is not ASCII: a certificate needs its xn-- form", h)
+		}
+		dnsNames = append(dnsNames, h)
+	}
+	return dnsNames, ips, nil
 }
 
 // ServerCertInfo describes an existing server certificate for a configuration
@@ -272,7 +309,7 @@ type ServerCertInfo struct {
 
 // InspectServerCert reads the server certificate at certPath and reports
 // whether it covers hostname, whether it has expired or is about to (30-day
-// margin) and, when caCertPath names a readable CA, whether that CA signed
+// margin) or is not valid yet and, when caCertPath names a readable CA, whether that CA signed
 // it. Nothing is written: this is the check behind "use existing
 // certificate", where problems are reported, never fixed by regenerating.
 func InspectServerCert(certPath, hostname, caCertPath string) (*ServerCertInfo, error) {
@@ -281,21 +318,12 @@ func InspectServerCert(certPath, hostname, caCertPath string) (*ServerCertInfo, 
 		return nil, err
 	}
 	info := &ServerCertInfo{Subject: cert.Subject.CommonName, NotAfter: cert.NotAfter}
-	now := time.Now()
-	switch {
-	case now.After(cert.NotAfter):
-		info.Warnings = append(info.Warnings, "expired on "+cert.NotAfter.Format("2006-01-02"))
-	case now.Add(30 * 24 * time.Hour).After(cert.NotAfter):
-		info.Warnings = append(info.Warnings, "expires on "+cert.NotAfter.Format("2006-01-02")+", less than 30 days from now")
+	info.Warnings, err = CheckCert(cert, CertCheck{Hostname: hostname, CAPath: caCertPath, IgnoreBadCA: true})
+	if errors.Is(err, ErrBadCA) {
+		err = nil // only a readable CA is checked against
 	}
-	if hostname != "" && !certCoversHost(cert, hostname) {
-		info.Warnings = append(info.Warnings,
-			fmt.Sprintf("does not cover the configured hostname %s (it is issued for %s)", hostname, certNames(cert)))
-	}
-	if caCertPath != "" {
-		if ca, err := readCertPEM(caCertPath); err == nil && cert.CheckSignatureFrom(ca) != nil {
-			info.Warnings = append(info.Warnings, "not signed by the CA "+caCertPath+", so devices trusting that CA will reject it")
-		}
+	if err != nil {
+		return nil, err
 	}
 	return info, nil
 }
@@ -347,6 +375,16 @@ func certNames(cert *x509.Certificate) string {
 	return strings.Join(names, ", ")
 }
 
+// certSubject builds a certificate subject. An empty organization is left
+// out instead of being written as an attribute with no value.
+func certSubject(organization, commonName string) pkix.Name {
+	name := pkix.Name{CommonName: commonName}
+	if organization != "" {
+		name.Organization = []string{organization}
+	}
+	return name
+}
+
 func newCertSerial() *big.Int {
 	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
 	return serial
@@ -375,7 +413,7 @@ func fileExists(path string) bool {
 }
 
 // loadCA loads an existing CA certificate and its private key from PEM files,
-// so a CA already trusted by the OS is reused instead of minting a new one.
+// so that the CA the caller names is the one that signs.
 func loadCA(certPath, keyPath string) (*x509.Certificate, crypto.Signer, error) {
 	certPEM, err := os.ReadFile(certPath)
 	if err != nil {
@@ -390,17 +428,9 @@ func loadCA(certPath, keyPath string) (*x509.Certificate, crypto.Signer, error) 
 		return nil, nil, fmt.Errorf("parsing CA cert: %w", err)
 	}
 
-	keyPEM, err := os.ReadFile(keyPath)
+	key, err := ReadPrivateKey(keyPath)
 	if err != nil {
-		return nil, nil, fmt.Errorf("reading CA key: %w", err)
-	}
-	kblock, _ := pem.Decode(keyPEM)
-	if kblock == nil {
-		return nil, nil, fmt.Errorf("decoding CA key PEM in %s", keyPath)
-	}
-	key, err := parsePrivateKey(kblock.Bytes)
-	if err != nil {
-		return nil, nil, fmt.Errorf("parsing CA key: %w", err)
+		return nil, nil, fmt.Errorf("CA key: %w", err)
 	}
 	return cert, key, nil
 }

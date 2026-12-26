@@ -1,4 +1,4 @@
-package certkit
+package upin
 
 import (
 	"encoding/base64"
@@ -13,15 +13,7 @@ import (
 
 // A CA minted a moment ago is in no trust store: the answer has to be no.
 func TestCheckCATrustedFreshCA(t *testing.T) {
-	paths, err := GenerateCerts(CertGenOptions{
-		CertsDir:     t.TempDir(),
-		Organization: "Test",
-		CAName:       "Test CA",
-		Hostname:     "localhost",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
+	paths := &CertPaths{CACert: caT(t).Cert}
 	if err := CheckCATrusted(paths.CACert); err == nil {
 		t.Fatal("a freshly generated CA is reported as trusted")
 	}
@@ -32,11 +24,13 @@ func TestCheckCATrustedFreshCA(t *testing.T) {
 
 // The server certificate signed by an untrusted CA is not trusted either.
 func TestCheckCATrustedLeafOfFreshCA(t *testing.T) {
+	ca := caT(t)
 	paths, err := GenerateCerts(CertGenOptions{
 		CertsDir:     t.TempDir(),
 		Organization: "Test",
-		CAName:       "Test CA",
-		Hostname:     "localhost",
+		Hostnames:    []string{"localhost"},
+		CACertPath:   ca.Cert,
+		CAKeyPath:    ca.Key,
 	})
 	if err != nil {
 		t.Fatal(err)

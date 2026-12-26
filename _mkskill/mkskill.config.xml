@@ -18,11 +18,11 @@ echo ERROR: tag %TAG% already exists - run -vinc first
 exit /b 1
 </create>
   </version-spec>
-  <project id="main" name="certkit" project-type="Go-Module">
+  <project id="main" name="upin" project-type="Go-Module">
     <meta>
-      <module>github.com/pablo-botella/certkit</module>
+      <module>github.com/pablo-botella/upin</module>
       <license>MIT</license>
-      <description>Certificate chores of a self-hosted HTTPS server in Go — mint a private CA and the server certificate it signs, reuse both across runs, inspect a certificate in place, load PKCS#12 files, manage the CA in the operating system trust store and pick or export certificates from the Windows certificate store; also a certkit command line tool. Use when working with github.com/pablo-botella/certkit or when a Go program has to issue and install its own TLS certificates.</description>
+      <description>upin (Utilities for Private Infrastructure and Names), a private PKI toolkit for Go: the certificate chores of a self-hosted HTTPS server — mint a private CA and the server certificate it signs, reuse both across runs, create and sign certificate requests, list, describe and check certificates from files, servers and the Windows store, manage the system trust store and edit the hosts file. Standard library only; PKCS#12 lives in github.com/pablo-botella/upinpfx and the upin command in github.com/pablo-botella/upin-cli. Use when working with github.com/pablo-botella/upin or when a Go program has to issue and install its own TLS certificates.</description>
     </meta>
   </project>
   <version-history max="10"></version-history>

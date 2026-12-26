@@ -1,4 +1,4 @@
-package certkit
+package upin
 
 import (
 	"crypto/rand"
@@ -39,12 +39,13 @@ func parseCertFile(t *testing.T, path string) *x509.Certificate {
 // leaf is reused when it still matches and regenerated (with the SAME CA)
 // when the hostname changes.
 func TestGenerateCertsReuse(t *testing.T) {
-	dir := t.TempDir()
+	ca := caT(t)
 	opts := CertGenOptions{
-		CertsDir:     dir,
+		CertsDir:     t.TempDir(),
 		Organization: "T",
-		CAName:       "T CA",
-		Hostname:     "one.local",
+		Hostnames:    []string{"one.local"},
+		CACertPath:   ca.Cert,
+		CAKeyPath:    ca.Key,
 	}
 
 	p1, err := GenerateCerts(opts)
@@ -66,7 +67,7 @@ func TestGenerateCertsReuse(t *testing.T) {
 	}
 
 	// Different hostname → SAME CA, new leaf covering the new name.
-	opts.Hostname = "two.local"
+	opts.Hostnames = []string{"two.local"}
 	p2, err := GenerateCerts(opts)
 	if err != nil {
 		t.Fatal(err)
@@ -121,8 +122,7 @@ func TestGenerateCertsExternalCA(t *testing.T) {
 	opts := CertGenOptions{
 		CertsDir:     dir,
 		Organization: "T",
-		CAName:       "unused",
-		Hostname:     "srv.local",
+		Hostnames:    []string{"srv.local"},
 		CACertPath:   caCertPath,
 		CAKeyPath:    caKeyPath,
 	}
@@ -148,8 +148,10 @@ func TestGenerateCertsExternalCA(t *testing.T) {
 	}
 
 	// A leaf signed by a DIFFERENT CA in place → must be re-signed.
-	other := t.TempDir()
-	pOther, err := GenerateCerts(CertGenOptions{CertsDir: other, Organization: "T", CAName: "Other CA", Hostname: "srv.local"})
+	other := caT(t)
+	pOther, err := GenerateCerts(CertGenOptions{
+		CertsDir: t.TempDir(), Organization: "T", Hostnames: []string{"srv.local"}, CACertPath: other.Cert, CAKeyPath: other.Key,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -173,8 +175,7 @@ func TestGenerateCertsInMemoryCA(t *testing.T) {
 	p, err := GenerateCerts(CertGenOptions{
 		CertsDir:     dir,
 		Organization: "T",
-		CAName:       "unused",
-		Hostname:     "mem.local",
+		Hostnames:    []string{"mem.local"},
 		CACert:       caLeaf,
 		CAKey:        caKey,
 	})
@@ -193,6 +194,50 @@ func TestGenerateCertsInMemoryCA(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "ca.key")); !os.IsNotExist(err) {
 		t.Fatal("in-memory CA key must never land on disk")
+	}
+}
+
+// TestGenerateCertsEmptyFields: a call that would write a certificate naming
+// nothing is refused and leaves nothing behind; an empty organization is left
+// out of the subject instead of being written with no value.
+func TestGenerateCertsEmptyFields(t *testing.T) {
+	// No hostname and nothing in place: no server certificate.
+	ca := caT(t)
+	dir := t.TempDir()
+	if _, err := GenerateCerts(CertGenOptions{CertsDir: dir, Organization: "T", CACertPath: ca.Cert, CAKeyPath: ca.Key}); err == nil {
+		t.Fatal("a server certificate was issued without a hostname")
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, "*")); len(left) > 0 {
+		t.Fatalf("files written by a refused call: %v", left)
+	}
+
+	// No organization: the attribute is absent from the subject.
+	dir = t.TempDir()
+	opts := CertGenOptions{CertsDir: dir, CACertPath: ca.Cert, CAKeyPath: ca.Key, Hostnames: []string{"box.example.com"}}
+	p, err := GenerateCerts(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if org := parseCertFile(t, p.ServerCert).Subject.Organization; len(org) > 0 {
+		t.Errorf("organization %q, want none", org)
+	}
+
+	// No hostname with a good server certificate in place: it is kept, as
+	// before, since nothing has to be issued.
+	opts.Hostnames = nil
+	p, err = GenerateCerts(opts)
+	if err != nil {
+		t.Fatalf("reuse without a hostname: %v", err)
+	}
+	if p.ServerCreated {
+		t.Fatal("server certificate reissued without a hostname")
+	}
+
+	// The same call fails once a certificate has to be issued.
+	opts.ForceServer = true
+	opts.Overwrite = true
+	if _, err := GenerateCerts(opts); err == nil {
+		t.Fatal("a server certificate was reissued without a hostname")
 	}
 }
 

@@ -1,4 +1,4 @@
-package certkit
+package upin
 
 import (
 	"bytes"

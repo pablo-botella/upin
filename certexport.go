@@ -1,4 +1,4 @@
-package certkit
+package upin
 
 import (
 	"crypto/rand"
@@ -58,34 +58,40 @@ func normalizeThumbprint(s string) (string, error) {
 const exportScript = `$ErrorActionPreference = 'Stop'
 try {
     [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-    $thumbprint = $env:CERTKIT_THUMBPRINT
-    $password = $env:CERTKIT_PFX_PASSWORD
-    $pfxPath = $env:CERTKIT_PFX_PATH
+    $thumbprint = $env:UPIN_THUMBPRINT
+    $password = $env:UPIN_PFX_PASSWORD
+    $pfxPath = $env:UPIN_PFX_PATH
 
-    $cert = $null
+    $cert = $null         # the copy that carries the private key
+    $publicOnly = $false  # a copy without one was seen
 
     # Search My (server certs) plus Root/CA (authorities) in both locations.
+    # The same certificate may sit in several stores, and only one copy
+    # carries the key (a CA: public in Root, with its key in My), so the
+    # search goes on until that copy turns up.
     foreach ($loc in @("LocalMachine","CurrentUser")) {
         foreach ($storeName in @("My","Root","CA")) {
             if ($cert) { break }
             $store = New-Object System.Security.Cryptography.X509Certificates.X509Store($storeName, $loc)
             try {
                 $store.Open("ReadOnly")
-                $found = $store.Certificates | Where-Object { $_.Thumbprint -eq $thumbprint } | Select-Object -First 1
-                if ($found) { $cert = $found }
+                foreach ($found in $store.Certificates) {
+                    if ($found.Thumbprint -ne $thumbprint) { continue }
+                    if ($found.HasPrivateKey) { $cert = $found; break }
+                    $publicOnly = $true
+                }
                 $store.Close()
             } catch {}
         }
     }
 
     if (-not $cert) {
+        if ($publicOnly) {
+            [Console]::Error.WriteLine("certificate $thumbprint does not have a private key")
+            exit 3
+        }
         [Console]::Error.WriteLine("certificate $thumbprint not found in the My, Root or CA stores of LocalMachine or CurrentUser")
         exit 2
-    }
-
-    if (-not $cert.HasPrivateKey) {
-        [Console]::Error.WriteLine("certificate $thumbprint does not have a private key")
-        exit 3
     }
 
     $bytes = $cert.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Pfx, $password)
@@ -98,9 +104,10 @@ try {
 // ExportCertFromStore exports a certificate (with private key) from the
 // Windows Certificate Store as a temporary PFX file. The certificate is
 // located by thumbprint in the My, Root and CA stores of both LocalMachine
-// and CurrentUser. The thumbprint may carry spaces or colons and be in
-// either case; one that is not 40 hexadecimal digits is refused with
-// ErrInvalidThumbprint before anything runs.
+// and CurrentUser; when it sits in several of them, the copy that carries
+// the private key is the one exported. The thumbprint may carry spaces or
+// colons and be in either case; one that is not 40 hexadecimal digits is
+// refused with ErrInvalidThumbprint before anything runs.
 //
 // tempPrefix starts the name of the temporary file (e.g. "myapp-cert"); the
 // rest of the name is unique to the call. The file is protected by a random
@@ -137,9 +144,9 @@ func ExportCertFromStore(thumbprint, tempPrefix string) (*CertExportResult, erro
 
 	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", exportScript)
 	cmd.Env = append(os.Environ(),
-		"CERTKIT_THUMBPRINT="+thumbprint,
-		"CERTKIT_PFX_PASSWORD="+password,
-		"CERTKIT_PFX_PATH="+pfxPath,
+		"UPIN_THUMBPRINT="+thumbprint,
+		"UPIN_PFX_PASSWORD="+password,
+		"UPIN_PFX_PATH="+pfxPath,
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
